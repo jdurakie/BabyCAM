@@ -560,6 +560,7 @@ class MainWindow(QMainWindow):
     def _tool_tab(self) -> None:
         page = QWidget()
         form = QFormLayout(page)
+        self.tool_form = form
         self.job_tool_picker = QComboBox()
         self.job_tool_picker.addItem("T1 · Unnamed endmill", 0)
         self.job_tool_picker.currentIndexChanged.connect(self._select_job_tool)
@@ -592,12 +593,11 @@ class MainWindow(QMainWindow):
         self.tool_name = self._field(form, "Tool name", hint="required")
         self.tool_number = self._field(form, "Tool number", "1")
         self.diameter = self._field(form, "Diameter (mm)", hint="required")
-        self.feed = self._field(form, "Feed (mm/min)", hint="required")
-        self.plunge = self._field(form, "Plunge (mm/min)", hint="required")
+        self.feed = self._field(form, "Cut feed (mm/min)", hint="required")
+        self.plunge = self._field(form, "Plunge feed (mm/min)", hint="required")
         self.rpm = self._field(form, "Spindle RPM", hint="required")
         self.stepdown = self._field(form, "Stepdown (mm)", hint="required")
         self.peck_depth = self._field(form, "Peck depth (mm)", hint="required")
-        self.peck_depth.setEnabled(False)
         self.cutting_length = self._field(form, "Usable cutting length (mm)", hint="optional")
         self.can_plunge = QCheckBox("Can plunge into material")
         self.can_plunge.toggled.connect(self._read_fields)
@@ -605,6 +605,7 @@ class MainWindow(QMainWindow):
         blank = QPushButton("Clear tool fields")
         blank.clicked.connect(self._blank_tool)
         form.addRow(blank)
+        self._update_tool_spec_fields(drilling=False)
         self.tabs.addTab(page, "Tools")
 
     def _cut_tab(self) -> None:
@@ -739,10 +740,7 @@ class MainWindow(QMainWindow):
         tool.can_plunge = self.can_plunge.isChecked()
         drilling = self.tool_kind.currentIndex() == 1
         tool.kind = "drill" if drilling else "endmill"
-        self.feed.setEnabled(not drilling)
-        self.stepdown.setEnabled(not drilling)
-        self.can_plunge.setEnabled(not drilling)
-        self.peck_depth.setEnabled(drilling)
+        self._update_tool_spec_fields(drilling)
         self._input_error = None
         for label, field in (("X offset", self.offset_x), ("Y offset", self.offset_y),
                              ("Through allowance", self.allowance), ("Spindle delay", self.delay)):
@@ -762,6 +760,13 @@ class MainWindow(QMainWindow):
         self._refresh_cut_tools(self._current_operation())
         self._update_operation_list()
         self._refresh()
+
+    def _update_tool_spec_fields(self, drilling: bool) -> None:
+        for field in (self.feed, self.stepdown, self.can_plunge):
+            self.tool_form.setRowVisible(field, not drilling)
+            field.setEnabled(not drilling)
+        self.tool_form.setRowVisible(self.peck_depth, drilling)
+        self.peck_depth.setEnabled(drilling)
 
     @staticmethod
     def _tool_label(tool: Tool) -> str:

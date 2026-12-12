@@ -323,6 +323,36 @@ class UIWorkflowTests(unittest.TestCase):
         item.setSelected(True)
         self.assertEqual(render(), unselected)
 
+    def test_tool_specs_show_only_fields_for_the_selected_tool_type(self):
+        window = MainWindow()
+        self.addCleanup(window.deleteLater)
+        window.tabs.setCurrentIndex(1)
+        page = window.tabs.currentWidget()
+        endmill_fields = (window.feed, window.stepdown, window.can_plunge)
+        for field in endmill_fields:
+            self.assertTrue(field.isVisibleTo(page))
+        self.assertFalse(window.peck_depth.isVisibleTo(page))
+        window.feed.setText("600")
+
+        window.tool_kind.setCurrentIndex(1)
+        for field in endmill_fields:
+            self.assertFalse(field.isVisibleTo(page))
+            label = window.tool_form.labelForField(field)
+            if label is not None:
+                self.assertFalse(label.isVisibleTo(page))
+        self.assertTrue(window.plunge.isVisibleTo(page))
+        self.assertTrue(window.peck_depth.isVisibleTo(page))
+        self.assertTrue(window.peck_depth.isEnabled())
+        self.assertTrue(window.peck_depth.property("invalid"))
+        window.peck_depth.setText("1.5")
+        self.assertFalse(window.peck_depth.property("invalid"))
+
+        window.tool_kind.setCurrentIndex(0)
+        self.assertFalse(window.peck_depth.isVisibleTo(page))
+        self.assertTrue(window.feed.isVisibleTo(page))
+        self.assertEqual(window.feed.text(), "600")
+        window.close()
+
     def test_required_fields_turn_red_until_valid(self):
         window = MainWindow()
         for field in (window.thickness, window.safe_z, window.tool_name, window.diameter,
