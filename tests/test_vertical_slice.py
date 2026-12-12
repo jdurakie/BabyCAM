@@ -8,7 +8,8 @@ import ezdxf
 from ezdxf import units
 
 from babycam.cam import (CAMError, auto_tab_anchors, dogbone_centers, grbl_gcode,
-                         plan_program, planned_path, profile_path, toggled_manual_tab_anchors)
+                         plan_program, plan_programs, planned_path, profile_path,
+                         toggled_manual_tab_anchors)
 from babycam.dxf_import import UnitSelectionRequired, load_dxf
 from babycam.model import Contour, Drawing, Job, Operation, Setup, Tool
 from babycam.path_edits import lengths, place_tabs, point_at
@@ -90,6 +91,78 @@ class ImportTests(unittest.TestCase):
 
 
 class ProgramTests(unittest.TestCase):
+    def test_drill_preset_round_trip_keeps_legacy_endmills(self):
+        with tempfile.TemporaryDirectory() as directory:
+            library = Path(directory) / "tools.json"
+            library.write_text('[{"number": 1, "name": "Legacy flat", "diameter": 2}]',
+                               encoding="utf-8")
+            legacy, = load_tools(library)
+            self.assertEqual(legacy.kind, "endmill")
+            drill = Tool(number=2, name="Drill", diameter=3, kind="drill", peck_depth=1.5)
+            save_tools([legacy, drill], library)
+            self.assertEqual(load_tools(library), [legacy, drill])
+
+    def test_follow_line_joins_without_branching_or_closing_an_open_cut(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "follow.dxf"
+            doc = ezdxf.new("R2010")
+            doc.units = units.MM
+            modelspace = doc.modelspace()
+            modelspace.add_line((0, 0), (5, 0), dxfattribs={"layer": "GROOVE"})
+            modelspace.add_arc((5, 5), 5, 270, 360, dxfattribs={"layer": "GROOVE"})
+            modelspace.add_lwpolyline([(20, 0), (30, 0), (30, 10), (20, 10)], close=True)
+            for endpoint in [(8, 10), (12, 10), (10, 12)]:
+                modelspace.add_line((10, 10), endpoint, dxfattribs={"layer": "BRANCH"})
+            doc.saveas(source)
+            drawing = load_dxf(source)
+        self.assertEqual(sum(item.layer == "BRANCH" for item in drawing.references), 3)
+        groove, = [item for item in drawing.references if item.layer == "GROOVE"]
+        self.assertEqual(groove.points[0], (0, 0))
+        self.assertAlmostEqual(groove.points[-1][0], 10)
+        self.assertAlmostEqual(groove.points[-1][1], 5)
+        operation = Operation(groove.id, "", "depth", 2, kind="follow", reverse=True)
+        loop = Operation(drawing.contours[0].id, "", "depth", 1, kind="follow")
+        job = Job(drawing, Tool(1, "Flat endmill", 3, 600, 250, 18000, 1, True, 8),
+                  Setup(thickness=6, safe_z=5), [operation, loop])
+        program = plan_program(job)
+        self.assertEqual(program.paths[0].points, groove.points[::-1])
+        self.assertEqual(program.paths[1].points, drawing.contours[0].points)
+        cutting_xy = [(move.x, move.y) for move in program.moves
+                      if move.kind == "G1" and move.x is not None]
+        expected = list(groove.points[-2::-1]) * 2 + list(drawing.contours[0].points[1:])
+        self.assertEqual(cutting_xy, expected)
+
+    def test_peck_drilling_uses_circle_centers_and_retracts_before_xy_travel(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "holes.dxf"
+            doc = ezdxf.new("R2010")
+            doc.units = units.IN
+            doc.modelspace().add_circle((1, 1), 0.2)
+            doc.modelspace().add_circle((2, 1), 0.2)
+            doc.saveas(source)
+            drawing = load_dxf(source)
+        first, second = drawing.contours
+        self.assertAlmostEqual(first.circle_center[0], 25.4)
+        self.assertAlmostEqual(first.circle_diameter, 10.16)
+        drill = Tool(number=2, name="3 mm drill", diameter=3, plunge=100, rpm=3000,
+                     cutting_length=8, kind="drill", peck_depth=2)
+        job = Job(drawing, drill, Setup(thickness=6, safe_z=5, offset_x=1),
+                  [Operation(first.id, "", "through", kind="drill"),
+                   Operation(second.id, "", "depth", 3, kind="drill")])
+        program, = plan_programs(job)
+        self.assertAlmostEqual(program.paths[0].points[0][0], 6.08)
+        self.assertAlmostEqual(program.paths[1].points[0][0], 31.48)
+        self.assertEqual(sum("drills a 3 mm hole" in warning for warning in program.warnings), 2)
+        self.assertEqual([move.z for move in program.moves if move.kind == "G1"],
+                         [-2, -4, -6, -6.1, -2, -3])
+        for index, move in enumerate(program.moves):
+            if move.kind == "G1":
+                self.assertEqual((move.x, move.y, move.feed), (None, None, 100))
+                self.assertEqual((program.moves[index + 1].kind, program.moves[index + 1].z), ("G0", 5))
+        drill.peck_depth = None
+        with self.assertRaisesRegex(CAMError, "peck depth"):
+            plan_programs(job)
+
     def test_default_spindle_mode_is_manual(self):
         self.assertFalse(Setup().automatic_spindle)
 

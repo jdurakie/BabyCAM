@@ -699,6 +699,60 @@ class UIWorkflowTests(unittest.TestCase):
         window.deleteLater()
         APPLICATION.processEvents()
 
+    def test_follow_and_drill_export_all_tool_files_together(self):
+        window = MainWindow()
+        self.addCleanup(window.deleteLater)
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "combined.dxf"
+            drawing = ezdxf.new("R2010")
+            drawing.units = units.MM
+            drawing.modelspace().add_line((0, 0), (12, 0))
+            drawing.modelspace().add_circle((5, 8), 2)
+            drawing.saveas(source)
+            window.open_dxf(str(source))
+            for field, value in ((window.thickness, "6"), (window.safe_z, "5"),
+                                 (window.tool_name, "Flat"), (window.diameter, "2"),
+                                 (window.feed, "600"), (window.plunge, "250"),
+                                 (window.rpm, "18000"), (window.stepdown, "1")):
+                field.setText(value)
+            window.can_plunge.setChecked(True)
+            window.tabs.setCurrentIndex(2)
+            window.contours.setCurrentRow(1)
+            buttons = {button.text(): button for button in window.findChildren(QPushButton)}
+            buttons["Follow Line"].click()
+            window.depth_mode.setCurrentIndex(2)
+            window.cut_depth.setText("1")
+            window.reverse_follow.setChecked(True)
+            self.assertTrue(any(item.data(2) == "follow-direction" for item in window.scene.items()))
+            self.assertEqual(planned_path(window.job, window.job.operations[0], None).points[0], (12, 0))
+
+            window.tabs.setCurrentIndex(1)
+            buttons["Add tool"].click()
+            window.tool_kind.setCurrentIndex(1)
+            for field, value in ((window.tool_name, "Twist drill"), (window.diameter, "3"),
+                                 (window.plunge, "100"), (window.rpm, "3000"),
+                                 (window.peck_depth, "2")):
+                field.setText(value)
+            window.tabs.setCurrentIndex(2)
+            window.contours.setCurrentRow(0)
+            buttons["Drill"].click()
+            self.assertEqual(window.export_button.property("exportState"), "blocked")
+            window.depth_mode.setCurrentIndex(1)
+            self.assertEqual(window.export_button.property("exportState"), "warnings")
+            self.assertTrue(any("drills a 3 mm hole" in warning for warning in window._export_warnings))
+            with patch.object(QFileDialog, "getExistingDirectory", return_value=directory) as choose:
+                window.export_button.click()
+            choose.assert_called_once()
+
+            expected_files = ["combined-T1-Flat.nc", "combined-T2-Twist-drill.nc"]
+            self.assertEqual(sorted(path.name for path in Path(directory).glob("*.nc")), expected_files)
+            mill, drill = [(Path(directory) / name).read_text() for name in expected_files]
+            self.assertIn("G0 X12 Y0", mill)
+            self.assertIn("G1 X0 Y0", mill)
+            self.assertIn("G0 X5 Y8\nG1 Z-2 F100\nG0 Z5\nG1 Z-4\nG0 Z5", drill)
+            self.assertNotIn("M6", mill + drill)
+        window.close()
+
     def test_explicit_depth_unlocks_export(self):
         window = MainWindow()
         self.assertEqual(window.export_button.text(), "Export GCode")

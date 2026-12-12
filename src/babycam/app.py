@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import sys
+import tempfile
 from ctypes import CDLL
 from dataclasses import replace
 from pathlib import Path
@@ -25,10 +27,10 @@ from PySide6.QtWidgets import (
 
 from . import recent_files
 from .cam import (CAMError, auto_tab_anchors, dogbone_centers, grbl_gcode, number,
-                  plan_program, planned_path, preview_paths, tab_anchors_from_positions,
+                  plan_programs, planned_path, preview_paths, tab_anchors_from_positions,
                   toggled_manual_tab_anchors)
 from .dxf_import import UnitSelectionRequired, load_dxf
-from .model import Job, Operation, Point, Tool
+from .model import Contour, Job, Operation, Point, Tool
 from .path_edits import lengths, point_at, split_for_tabs
 from .tool_library import copy_tool, load_tools, save_tools
 
@@ -343,9 +345,9 @@ class MainWindow(QMainWindow):
 
         left = QWidget()
         left_layout = QVBoxLayout(left)
-        left_layout.addWidget(QLabel("DXF contours"))
+        left_layout.addWidget(QLabel("DXF geometry"))
         left_layout.addWidget(self.contours, 3)
-        left_layout.addWidget(QLabel("Cuts (inside first on export)"))
+        left_layout.addWidget(QLabel("Cuts"))
         left_layout.addWidget(self.operations, 2)
         self.export_button = QPushButton("Export GCode")
         self.export_button.setFixedHeight(52)
@@ -480,8 +482,8 @@ class MainWindow(QMainWindow):
 
     def _update_field_highlights(self) -> None:
         for field in (self.thickness, self.safe_z, self.diameter, self.feed,
-                      self.plunge, self.stepdown):
-            self._mark_invalid(field, not _positive_field(field))
+                      self.plunge, self.stepdown, self.peck_depth):
+            self._mark_invalid(field, field.isEnabled() and not _positive_field(field))
         self._mark_invalid(self.tool_name, not bool(self.tool_name.text().strip()))
         for field in (self.tool_number, self.rpm):
             self._mark_invalid(field, not _positive_integer_field(field))
@@ -556,6 +558,15 @@ class MainWindow(QMainWindow):
     def _tool_tab(self) -> None:
         page = QWidget()
         form = QFormLayout(page)
+        self.job_tool_picker = QComboBox()
+        self.job_tool_picker.addItem("T1 · Unnamed endmill", 0)
+        self.job_tool_picker.currentIndexChanged.connect(self._select_job_tool)
+        tool_row = QHBoxLayout()
+        tool_row.addWidget(self.job_tool_picker, 1)
+        add_tool = QPushButton("Add tool")
+        add_tool.clicked.connect(self._add_job_tool)
+        tool_row.addWidget(add_tool)
+        form.addRow("Job tool", tool_row)
         self.preset_picker = QComboBox()
         self._refresh_preset_picker()
         form.addRow("Global tool library", self.preset_picker)
@@ -565,47 +576,56 @@ class MainWindow(QMainWindow):
         preset_row.addWidget(use_button)
         manage_button = QPushButton("Manage presets…")
         manage_menu = QMenu(manage_button)
-        manage_menu.addAction("Save or update current endmill…", self._save_preset)
+        manage_menu.addAction("Save or update current tool…", self._save_preset)
         manage_menu.addSeparator()
         manage_menu.addAction("Delete selected preset…", self._delete_preset)
         manage_button.setMenu(manage_menu)
         preset_row.addWidget(manage_button)
         form.addRow(preset_row)
         form.addRow(QLabel("The job uses a copy. Editing it does not change the preset."))
-        self.tool_name = self._field(form, "Endmill name", hint="required")
+        self.tool_kind = QComboBox()
+        self.tool_kind.addItems(["Endmill", "Drill bit"])
+        self.tool_kind.currentIndexChanged.connect(self._read_fields)
+        form.addRow("Tool type", self.tool_kind)
+        self.tool_name = self._field(form, "Tool name", hint="required")
         self.tool_number = self._field(form, "Tool number", "1")
         self.diameter = self._field(form, "Diameter (mm)", hint="required")
         self.feed = self._field(form, "Feed (mm/min)", hint="required")
         self.plunge = self._field(form, "Plunge (mm/min)", hint="required")
         self.rpm = self._field(form, "Spindle RPM", hint="required")
         self.stepdown = self._field(form, "Stepdown (mm)", hint="required")
+        self.peck_depth = self._field(form, "Peck depth (mm)", hint="required")
+        self.peck_depth.setEnabled(False)
         self.cutting_length = self._field(form, "Usable cutting length (mm)", hint="optional")
         self.can_plunge = QCheckBox("Can plunge into material")
         self.can_plunge.toggled.connect(self._read_fields)
         form.addRow(self.can_plunge)
-        blank = QPushButton("New blank job endmill")
+        blank = QPushButton("Clear tool fields")
         blank.clicked.connect(self._blank_tool)
         form.addRow(blank)
-        self.tabs.addTab(page, "Endmill")
+        self.tabs.addTab(page, "Tools")
 
     def _cut_tab(self) -> None:
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.addWidget(QLabel("Select contours in the drawing or left list."))
-        row = QHBoxLayout()
-        inside = QPushButton("Inside cut")
-        outside = QPushButton("Outside cut")
-        inside.clicked.connect(lambda: self._assign("inside"))
-        outside.clicked.connect(lambda: self._assign("outside"))
-        row.addWidget(inside)
-        row.addWidget(outside)
-        layout.addLayout(row)
+        layout.addWidget(QLabel("Select geometry in the drawing or left list."))
+        for actions in ((("Inside cut", "inside"), ("Outside cut", "outside")),
+                        (("Follow Line", "follow"), ("Drill", "drill"))):
+            row = QHBoxLayout()
+            for label, cut in actions:
+                button = QPushButton(label)
+                button.clicked.connect(lambda _checked=False, cut=cut: self._assign(cut))
+                row.addWidget(button)
+            layout.addLayout(row)
         box = QGroupBox("Selected cut")
         self.selected_cut_box = box
         form = QFormLayout(box)
+        self.cut_form = form
         self.cut_label = QLabel("No cut selected")
         self.cut_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
-        form.addRow("Contour", self.cut_label)
+        form.addRow("Geometry", self.cut_label)
+        self.cut_tool = QComboBox()
+        self.cut_tool.currentIndexChanged.connect(self._edit_operation)
         self.depth_mode = ValidatedComboBox()
         self.depth_mode.addItems(["Depth not selected", "Through", "To depth"])
         self.depth_mode.currentIndexChanged.connect(self._edit_operation)
@@ -624,11 +644,17 @@ class MainWindow(QMainWindow):
         self.cut_depth_label = QLabel("To depth (mm)")
         form.addRow(self.cut_depth_label, self.cut_depth)
         self._set_cut_depth_enabled(False)
+        form.addRow("Tool", self.cut_tool)
         self.direction = QComboBox()
         self.direction.addItems(["Climb", "Conventional"])
         self.direction.currentIndexChanged.connect(self._edit_operation)
         form.addRow("Cut direction", self.direction)
+        self.reverse_follow = QCheckBox("Reverse direction")
+        self.reverse_follow.toggled.connect(self._edit_operation)
+        self.reverse_follow.hide()
+        form.addRow(self.reverse_follow)
         tab_controls = QWidget()
+        self.cut_tab_controls = tab_controls
         tab_controls.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         tab_row = QHBoxLayout(tab_controls)
         tab_row.setContentsMargins(0, 0, 0, 0)
@@ -676,7 +702,8 @@ class MainWindow(QMainWindow):
     def _read_fields(self, *_args) -> None:
         if self._refreshing:
             return
-        setup, tool = self.job.setup, self.job.tool
+        setup = self.job.setup
+        tool = self.job.tools()[self.job_tool_picker.currentData()]
         setup.thickness = _float(self.thickness.text())
         setup.safe_z = _float(self.safe_z.text())
         setup.stock_width = _float(self.stock_width.text())
@@ -704,8 +731,15 @@ class MainWindow(QMainWindow):
         rpm = _float(self.rpm.text())
         tool.rpm = int(rpm) if rpm is not None and rpm.is_integer() else None
         tool.stepdown = _float(self.stepdown.text())
+        tool.peck_depth = _float(self.peck_depth.text())
         tool.cutting_length = _float(self.cutting_length.text())
         tool.can_plunge = self.can_plunge.isChecked()
+        drilling = self.tool_kind.currentIndex() == 1
+        tool.kind = "drill" if drilling else "endmill"
+        self.feed.setEnabled(not drilling)
+        self.stepdown.setEnabled(not drilling)
+        self.can_plunge.setEnabled(not drilling)
+        self.peck_depth.setEnabled(drilling)
         self._input_error = None
         for label, field in (("X offset", self.offset_x), ("Y offset", self.offset_y),
                              ("Through allowance", self.allowance), ("Spindle delay", self.delay)):
@@ -721,7 +755,56 @@ class MainWindow(QMainWindow):
                 or setup.dogbone_clearance < 0 or
                 (setup.tab_width is not None and setup.tab_width <= 0)):
             self._input_error = "Check tab count, width, rise (0–100%), and dogbone clearance."
+        self._refresh_job_tools()
+        self._refresh_cut_tools(self._current_operation())
+        self._update_operation_list()
         self._refresh()
+
+    @staticmethod
+    def _tool_label(tool: Tool) -> str:
+        kind = "drill bit" if tool.kind == "drill" else "endmill"
+        return f"T{tool.number} · {tool.name or 'Unnamed ' + kind}"
+
+    def _refresh_job_tools(self, selected: int | None = None) -> None:
+        picker = self.job_tool_picker
+        if selected is None:
+            selected = picker.currentData()
+        picker.blockSignals(True)
+        picker.clear()
+        for tool_id, tool in self.job.tools().items():
+            picker.addItem(self._tool_label(tool), tool_id)
+        picker.setCurrentIndex(picker.findData(selected))
+        picker.blockSignals(False)
+
+    def _refresh_cut_tools(self, operation: Operation | None) -> None:
+        picker = self.cut_tool
+        picker.blockSignals(True)
+        picker.clear()
+        if operation is not None:
+            kind = "drill" if operation.kind == "drill" else "endmill"
+            for tool_id, tool in self.job.tools().items():
+                if tool.kind == kind:
+                    picker.addItem(self._tool_label(tool), tool_id)
+            picker.setCurrentIndex(picker.findData(operation.tool_id))
+        picker.blockSignals(False)
+
+    def _add_job_tool(self) -> None:
+        tools = self.job.tools()
+        tool_id = max(tools) + 1
+        self.job.additional_tools[tool_id] = Tool(number=max(tool.number for tool in tools.values()) + 1)
+        self._refresh_job_tools(tool_id)
+        self._select_job_tool()
+
+    def _select_job_tool(self) -> None:
+        self._show_tool(self.job.tools()[self.job_tool_picker.currentData()])
+
+    def _replace_job_tool(self, tool: Tool) -> None:
+        tool_id = self.job_tool_picker.currentData()
+        if tool_id == 0:
+            self.job.tool = tool
+        else:
+            self.job.additional_tools[tool_id] = tool
+        self._show_tool(tool)
 
     def _refresh_preset_picker(self) -> None:
         current = self.preset_picker.currentText() if hasattr(self, "preset_picker") else ""
@@ -729,21 +812,20 @@ class MainWindow(QMainWindow):
             return
         self.preset_picker.clear()
         for tool in self.tool_presets:
-            self.preset_picker.addItem(f"T{tool.number} · {tool.name}")
+            self.preset_picker.addItem(self._tool_label(tool))
         index = self.preset_picker.findText(current)
         if index >= 0:
             self.preset_picker.setCurrentIndex(index)
 
     def _show_tool(self, tool: Tool) -> None:
         self._refreshing = True
-        for field, value in ((self.tool_name, tool.name), (self.tool_number, str(tool.number)),
-                             (self.diameter, number(tool.diameter) if tool.diameter is not None else ""),
-                             (self.feed, number(tool.feed) if tool.feed is not None else ""),
-                             (self.plunge, number(tool.plunge) if tool.plunge is not None else ""),
-                             (self.rpm, str(tool.rpm) if tool.rpm is not None else ""),
-                             (self.stepdown, number(tool.stepdown) if tool.stepdown is not None else ""),
-                             (self.cutting_length, number(tool.cutting_length) if tool.cutting_length is not None else "")):
-            field.setText(value)
+        self.tool_kind.setCurrentIndex(1 if tool.kind == "drill" else 0)
+        for field, value in ((self.tool_name, tool.name), (self.tool_number, tool.number),
+                             (self.diameter, tool.diameter), (self.feed, tool.feed),
+                             (self.plunge, tool.plunge), (self.rpm, tool.rpm),
+                             (self.stepdown, tool.stepdown), (self.peck_depth, tool.peck_depth),
+                             (self.cutting_length, tool.cutting_length)):
+            field.setText(str(value) if value is not None else "")
         self.can_plunge.setChecked(tool.can_plunge)
         self._refreshing = False
         self._read_fields()
@@ -751,26 +833,26 @@ class MainWindow(QMainWindow):
     def _use_preset(self) -> None:
         index = self.preset_picker.currentIndex()
         if index < 0:
-            self._set_message("The tool library is empty. Enter an endmill and save it as a preset.", error=True)
+            self._set_message("The tool library is empty. Enter a tool and save it as a preset.", error=True)
             return
-        self.job.tool = copy_tool(self.tool_presets[index])
-        self._show_tool(self.job.tool)
+        self._replace_job_tool(copy_tool(self.tool_presets[index]))
 
     def _save_preset(self) -> None:
         if self.library_error:
             self._set_message(self.library_error + " Repair the library file before saving presets.", error=True)
             return
-        tool = self.job.tool
+        tool = self.job.tools()[self.job_tool_picker.currentData()]
+        settings = (tool.peck_depth,) if tool.kind == "drill" else (tool.feed, tool.stepdown)
         if (not tool.name or tool.number < 1 or
                 any(value is None or value <= 0 for value in
-                    (tool.diameter, tool.feed, tool.plunge, tool.rpm, tool.stepdown))):
-            self._set_message("Complete the endmill name, number, diameter, feeds, RPM, and stepdown before saving a preset.", error=True)
+                    (tool.diameter, tool.plunge, tool.rpm, *settings))):
+            self._set_message("Complete the required tool fields before saving a preset.", error=True)
             return
         previous = next((i for i, preset in enumerate(self.tool_presets)
-                         if preset.name == tool.name), None)
+                         if preset.name == tool.name and preset.kind == tool.kind), None)
         if previous is not None and QMessageBox.question(
-                self, "Update endmill preset",
-                f"Replace the global preset '{tool.name}' with the current job endmill?",
+                self, "Update tool preset",
+                f"Replace the global preset '{tool.name}' with the current job tool?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
             return
@@ -789,7 +871,7 @@ class MainWindow(QMainWindow):
         self.tool_presets = updated
         self._refresh_preset_picker()
         self.preset_picker.setCurrentIndex(selected)
-        self._set_message(f"Saved global endmill preset: {tool.name}.")
+        self._set_message(f"Saved global tool preset: {tool.name}.")
 
     def _delete_preset(self) -> None:
         index = self.preset_picker.currentIndex()
@@ -797,7 +879,7 @@ class MainWindow(QMainWindow):
             return
         name = self.tool_presets[index].name
         if QMessageBox.question(
-                self, "Delete endmill preset", f"Delete the global preset '{name}'?",
+                self, "Delete tool preset", f"Delete the global preset '{name}'?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
             return
@@ -809,11 +891,11 @@ class MainWindow(QMainWindow):
             return
         self.tool_presets = remaining
         self._refresh_preset_picker()
-        self._set_message("Deleted preset. The current job endmill is unchanged.")
+        self._set_message(f"Deleted global tool preset: {name}.")
 
     def _blank_tool(self) -> None:
-        self.job.tool = Tool()
-        self._show_tool(self.job.tool)
+        tool = self.job.tools()[self.job_tool_picker.currentData()]
+        self._replace_job_tool(Tool(number=tool.number, kind=tool.kind))
 
     def _open_dialog(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Open DXF", "", "DXF drawings (*.dxf)")
@@ -857,12 +939,16 @@ class MainWindow(QMainWindow):
             self.job.drawing = drawing
             self.job.operations.clear()
             self.contours.clear()
-            for contour in drawing.contours:
-                label = f"{contour.layer} · {contour.id}"
-                if contour.error:
+            for geometry in drawing.geometry():
+                label = f"{geometry.layer} · {geometry.id}"
+                if not isinstance(geometry, Contour):
+                    label += " · open"
+                elif geometry.circle_center is not None:
+                    label += " · circle"
+                if geometry.error:
                     label += " · invalid"
                 item = QListWidgetItem(label)
-                item.setData(Qt.ItemDataRole.UserRole, contour.id)
+                item.setData(Qt.ItemDataRole.UserRole, geometry.id)
                 self.contours.addItem(item)
             self._update_operation_list()
             self._operation_selected()
@@ -881,26 +967,34 @@ class MainWindow(QMainWindow):
         if self.job.drawing is None:
             self._set_message("Open a DXF first.", error=True)
             return
-        if not self.job.tool.name or not self.job.tool.diameter or not self.job.tool.can_plunge:
-            self._set_message("Enter an endmill name and diameter and confirm it can plunge before assigning cuts.", error=True)
+        kind = side if side in {"follow", "drill"} else "profile"
+        tool_id = self.job_tool_picker.currentData()
+        tool = self.job.tools()[tool_id]
+        if kind == "drill":
+            valid_tool = tool.kind == "drill" and tool.name and tool.diameter and tool.diameter > 0
+            tool_error = "Select a job drill bit with a name and diameter before assigning holes."
+        else:
+            valid_tool = (tool.kind == "endmill" and tool.name and tool.diameter
+                          and tool.diameter > 0 and tool.can_plunge)
+            tool_error = "Select a job endmill with a name and diameter and confirm it can plunge before assigning cuts."
+        if not valid_tool:
+            self._set_message(tool_error, error=True)
             self.tabs.setCurrentIndex(1)
             return
         selected = [item.data(Qt.ItemDataRole.UserRole) for item in self.contours.selectedItems()]
         if not selected:
-            self._set_message("Select one or more DXF contours first.", error=True)
+            self._set_message("Select one or more DXF paths or circles first.", error=True)
             return
         added: list[str] = []
         creation_error: str | None = None
         for identifier in selected:
-            contour = next(c for c in self.job.drawing.contours if c.id == identifier)
-            if contour.error:
-                creation_error = f"Cannot cut {contour.layer}: {contour.error}."
-                continue
             if any(op.contour_id == identifier for op in self.job.operations):
                 continue
             setup = self.job.setup
             candidate = Operation(
-                identifier, side, tabs=setup.default_tabs, dogbones=setup.default_dogbones,
+                identifier, side if kind == "profile" else "", kind=kind, tool_id=tool_id,
+                tabs=kind == "profile" and setup.default_tabs,
+                dogbones=kind == "profile" and setup.default_dogbones,
                 tab_min=setup.tab_min, tab_max=setup.tab_max,
                 tab_width=setup.tab_width if setup.tab_width is not None else setup.thickness,
                 tab_rise=setup.tab_rise)
@@ -928,12 +1022,15 @@ class MainWindow(QMainWindow):
         self.operations.blockSignals(True)
         self.operations.clear()
         if self.job.drawing:
-            labels = {c.id: c.layer for c in self.job.drawing.contours}
+            labels = {item.id: item.layer for item in self.job.drawing.geometry()}
             for operation in self.job.operations:
                 depth = ("Through" if operation.depth_mode == "through" else
                          f"{number(operation.depth)} mm" if operation.depth_mode == "depth" and operation.depth
                          else "Depth not selected")
-                item = QListWidgetItem(f"{operation.side.title()} · {labels.get(operation.contour_id, '?')} · {depth}")
+                tool = self.job.tool_for(operation)
+                tool_label = f" · T{tool.number}" if tool is not None else ""
+                layer = labels.get(operation.contour_id, "?")
+                item = QListWidgetItem(f"{operation.label} · {layer} · {depth}{tool_label}")
                 if operation.tabs:
                     item.setText(item.text() + " · Tabs")
                 if operation.dogbones:
@@ -992,21 +1089,26 @@ class MainWindow(QMainWindow):
         self._refreshing = True
         self.selected_cut_box.setEnabled(operation is not None)
         if operation and self.job.drawing:
-            match = next(((index, item) for index, item in enumerate(self.job.drawing.contours, 1)
+            match = next(((index, item) for index, item in enumerate(self.job.drawing.geometry(), 1)
                           if item.id == operation.contour_id), None)
             if match:
-                contour_number, contour = match
-                self.cut_label.setText(
-                    f"{operation.side.title()} · {contour.layer} (contour {contour_number})")
+                index, geometry = match
+                source = "contour" if isinstance(geometry, Contour) else "path"
+                self.cut_label.setText(f"{operation.label} · {geometry.layer} ({source} {index})")
             else:
-                self.cut_label.setText(operation.side.title())
+                self.cut_label.setText(operation.label)
         else:
             self.cut_label.setText("No cut selected")
         self.depth_mode.setCurrentIndex(
             1 if operation and operation.depth_mode == "through" else
             2 if operation and operation.depth_mode == "depth" else 0)
         self.cut_depth.setText(number(operation.depth) if operation and operation.depth else "")
+        self._refresh_cut_tools(operation)
+        profile = bool(operation and operation.kind == "profile")
+        follow = bool(operation and operation.kind == "follow")
         self.direction.setCurrentIndex(1 if operation and operation.direction == "conventional" else 0)
+        self.reverse_follow.setChecked(bool(follow and operation.reverse))
+        self.cut_form.setRowVisible(self.reverse_follow, follow)
         self.cut_dogbones.setChecked(bool(operation and operation.dogbones))
         self.cut_tab_min.setValue((operation.tab_min if operation and operation.tab_min is not None
                                    else self.job.setup.tab_min))
@@ -1037,10 +1139,13 @@ class MainWindow(QMainWindow):
                 pass
         self.dogbone_list.blockSignals(False)
         self._set_cut_depth_enabled(bool(operation and operation.depth_mode == "depth"))
+        for field in (self.direction, self.cut_tab_controls, self.cut_dogbones, self.cut_tab_min,
+                      self.cut_tab_max, self.cut_tab_width, self.cut_tab_rise, self.dogbone_list):
+            self.cut_form.setRowVisible(field, profile or operation is None)
         for widget in (self.tab_auto_button, self.tab_manual_button, self.tab_clear_button,
                        self.cut_dogbones, self.cut_tab_min, self.cut_tab_max,
                        self.cut_tab_width, self.cut_tab_rise):
-            widget.setEnabled(operation is not None)
+            widget.setEnabled(profile)
         self.tab_clear_button.setEnabled(bool(operation and operation.tabs))
         self._refreshing = False
         self._refresh()
@@ -1140,14 +1245,19 @@ class MainWindow(QMainWindow):
         old = replace(operation, suppressed_dogbones=set(operation.suppressed_dogbones))
         operation.depth_mode = (None, "through", "depth")[self.depth_mode.currentIndex()]
         operation.depth = _float(self.cut_depth.text())
-        operation.direction = "conventional" if self.direction.currentIndex() else "climb"
-        operation.dogbones = self.cut_dogbones.isChecked()
-        operation.tab_min = self.cut_tab_min.value()
-        operation.tab_max = self.cut_tab_max.value()
-        operation.tab_width = _float(self.cut_tab_width.text())
-        operation.tab_rise = _float(self.cut_tab_rise.text())
-        if operation.tabs and operation.tab_width is None:
-            operation.tab_width = self.job.setup.tab_width or self.job.setup.thickness
+        if self.cut_tool.currentData() is not None:
+            operation.tool_id = self.cut_tool.currentData()
+        if operation.kind == "follow":
+            operation.reverse = self.reverse_follow.isChecked()
+        elif operation.kind == "profile":
+            operation.direction = "conventional" if self.direction.currentIndex() else "climb"
+            operation.dogbones = self.cut_dogbones.isChecked()
+            operation.tab_min = self.cut_tab_min.value()
+            operation.tab_max = self.cut_tab_max.value()
+            operation.tab_width = _float(self.cut_tab_width.text())
+            operation.tab_rise = _float(self.cut_tab_rise.text())
+            if operation.tabs and operation.tab_width is None:
+                operation.tab_width = self.job.setup.tab_width or self.job.setup.thickness
         try:
             planned_path(self.job, operation, None)
         except CAMError as exc:
@@ -1256,56 +1366,67 @@ class MainWindow(QMainWindow):
             origin_item = self.scene.addPath(origin, origin_pen)
             origin_item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
             origin_item.setData(2, "origin")
-            for reference in drawing.references:
-                pen = QPen(QColor("#65717f"), 1, Qt.PenStyle.DashLine)
-                pen.setCosmetic(True)
-                self.scene.addPath(_path(placed(reference.points)), pen)
-            for contour in drawing.contours:
-                is_selected = contour.id in selected_ids
+            for geometry in drawing.geometry():
+                is_selected = geometry.id in selected_ids
                 pen = QPen(QColor("#ffe27a" if is_selected else
-                                  "#e79081" if contour.error else "#d3d8de"),
+                                  "#e79081" if geometry.error else "#d3d8de"),
                            3.5 if is_selected else 1.5)
                 pen.setCosmetic(True)
-                item = ContourItem(_path(placed(contour.points)))
+                item = ContourItem(_path(placed(geometry.points)))
                 item.setPen(pen)
                 self.scene.addItem(item)
-                item.setData(0, contour.id)
-                item.setData(1, bool(contour.error))
+                item.setData(0, geometry.id)
+                item.setData(1, bool(geometry.error))
                 item.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable)
                 item.setZValue(5 if is_selected else 2)
                 item.setSelected(is_selected)
             paths, errors = preview_paths(self.job)
             selected_op = self._current_operation()
             for planned in paths:
+                operation = planned.operation
+                selected = operation is selected_op
+                color = _cut_preview_color(operation)
+                diameter = self.job.tool_for(operation).diameter
+                x, y = planned.points[0]
+                radius = diameter / 2
+                drill = operation.kind == "drill"
                 graphic = _path(planned.points)
-                selected = selected_op and planned.operation.contour_id == selected_op.contour_id
-                color = _cut_preview_color(planned.operation)
-                diameter = self.job.tool.diameter
-                if diameter:
+                if drill:
+                    graphic.addEllipse(QRectF(x - radius, y - radius, diameter, diameter))
+                    graphic.moveTo(x - radius, y)
+                    graphic.lineTo(x + radius, y)
+                    graphic.moveTo(x, y - radius)
+                    graphic.lineTo(x, y + radius)
+                    disk = QColor(color)
+                    disk.setAlpha(115 if selected else 75)
+                    sweep = self.scene.addEllipse(x - radius, y - radius, diameter, diameter,
+                                                  QPen(Qt.PenStyle.NoPen), disk)
+                else:
                     sweep_color = QColor(color)
                     sweep_color.setAlpha(90 if selected else 55)
                     sweep_pen = QPen(sweep_color, diameter)
                     sweep_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
                     sweep_pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
                     sweep = self.scene.addPath(graphic, sweep_pen)
-                    sweep.setData(2, "cutter-sweep")
-                    sweep.setZValue(3)
+                sweep.setData(2, "cutter-sweep")
+                sweep.setZValue(3)
                 pen = QPen(QColor(color), 2.5 if selected else 1.5)
                 pen.setCosmetic(True)
                 self.scene.addPath(graphic, pen).setZValue(4)
-                identifier = planned.operation.contour_id
+                identifier = operation.contour_id
                 hit = CutHitItem(
                     graphic, lambda point, identifier=identifier: self._cut_clicked(identifier, point))
                 hit.setData(2, "cut-hit")
                 hit.setData(3, identifier)
                 hit.setZValue(9)
                 self.scene.addItem(hit)
-                x, y = planned.points[0]
-                radius = diameter / 2
-                marker = self.scene.addEllipse(x - radius, y - radius, 2 * radius, 2 * radius,
-                                               QPen(Qt.PenStyle.NoPen), QColor(color))
-                marker.setData(2, "start-marker")
-                marker.setZValue(5)
+                if not drill:
+                    marker = self.scene.addEllipse(x - radius, y - radius, diameter, diameter,
+                                                   QPen(Qt.PenStyle.NoPen), QColor(color))
+                    marker.setData(2, "start-marker")
+                    marker.setZValue(5)
+                if operation.kind == "follow":
+                    self._draw_follow_direction(planned.points, color)
                 if planned.tabs:
                     segments = split_for_tabs(planned.points, planned.tabs, planned.tab_width)
                     tab_pen = QPen(QColor("#c48cff"), 4)
@@ -1329,7 +1450,7 @@ class MainWindow(QMainWindow):
                         continue
                     foot = planned.points[i - 1]
                     self.scene.addLine(foot[0], foot[1], bx, by, relief_pen).setZValue(7)
-                    cutter_radius = (self.job.tool.diameter or 1) / 2
+                    cutter_radius = radius
                     sweep = self.scene.addEllipse(
                         bx - cutter_radius, by - cutter_radius, 2 * cutter_radius, 2 * cutter_radius,
                         QPen(QColor("#f6a552")), QColor(246, 165, 82, 35))
@@ -1348,23 +1469,25 @@ class MainWindow(QMainWindow):
         try:
             if self._input_error:
                 raise CAMError(self._input_error)
-            program = plan_program(self.job)
+            programs = plan_programs(self.job)
             travel = QPainterPath()
-            current_x: float | None = None
-            current_y: float | None = None
-            for move in program.moves:
-                new_x = move.x if move.x is not None else current_x
-                new_y = move.y if move.y is not None else current_y
-                if move.kind == "G0" and (move.x is not None or move.y is not None):
-                    if current_x is not None and current_y is not None and new_x is not None and new_y is not None:
+            for program in programs:
+                current_x: float | None = None
+                current_y: float | None = None
+                for move in program.moves:
+                    new_x = move.x if move.x is not None else current_x
+                    new_y = move.y if move.y is not None else current_y
+                    if (move.kind == "G0" and (move.x is not None or move.y is not None)
+                            and current_x is not None and current_y is not None
+                            and new_x is not None and new_y is not None):
                         travel.moveTo(current_x, current_y)
                         travel.lineTo(new_x, new_y)
-                current_x, current_y = new_x, new_y
+                    current_x, current_y = new_x, new_y
             travel_pen = QPen(QColor("#8190a3"), 1, Qt.PenStyle.DashLine)
             travel_pen.setCosmetic(True)
             self.scene.addPath(travel, travel_pen).setZValue(3)
             warnings = list(drawing.warnings) if drawing else []
-            warnings.extend(program.warnings)
+            warnings.extend(dict.fromkeys(warning for program in programs for warning in program.warnings))
             self._set_export_state("warnings" if warnings else "ready", warnings=warnings)
         except CAMError as exc:
             issue = errors[0] if errors else str(exc)
@@ -1376,26 +1499,80 @@ class MainWindow(QMainWindow):
         self._refreshing = False
         self._apply_tab_placement_ui()
 
+    def _draw_follow_direction(self, points: tuple[Point, ...], color: str) -> None:
+        distances = lengths(points)
+        position = distances[-1] / 3
+        x, y = point_at(points, distances, position)
+        ahead_x, ahead_y = point_at(points, distances, position + distances[-1] / 100)
+        angle = math.atan2(y - ahead_y, ahead_x - x)
+        arrow = QPainterPath()
+        arrow.moveTo(-7, -4)
+        arrow.lineTo(0, 0)
+        arrow.lineTo(-7, 4)
+        marker = self.scene.addPath(arrow, QPen(QColor(color), 2))
+        marker.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+        marker.setPos(x, y)
+        marker.setRotation(math.degrees(angle))
+        marker.setData(2, "follow-direction")
+        marker.setZValue(6)
+
     def _export(self) -> None:
         if self._tab_placement_id is not None:
             return
         try:
             if self._input_error:
                 raise CAMError(self._input_error)
-            program = plan_program(self.job)
+            programs = plan_programs(self.job)
         except CAMError as exc:
             QMessageBox.warning(self, "Cannot export", str(exc))
             return
-        suggestion = str(self.job.drawing.path.with_suffix(".nc")) if self.job.drawing else ""
-        destination, _ = QFileDialog.getSaveFileName(self, "Export GRBL G-code", suggestion, "G-code (*.nc)")
-        if not destination:
-            return
+        source = self.job.drawing.path
+        if len(programs) == 1:
+            filename, _ = QFileDialog.getSaveFileName(
+                self, "Export GRBL G-code", str(source.with_suffix(".nc")), "G-code (*.nc)")
+            if not filename:
+                return
+            destinations = [Path(filename)]
+        else:
+            directory = QFileDialog.getExistingDirectory(
+                self, "Export all tool programs", str(source.parent))
+            if not directory:
+                return
+            destinations = []
+            for program in programs:
+                tool = program.tool
+                name = re.sub(r"[^A-Za-z0-9_-]+", "-", tool.name).strip("-_")[:48]
+                suffix = f"-{name}" if name else ""
+                destinations.append(Path(directory) / f"{source.stem[:128]}-T{tool.number}{suffix}.nc")
+            existing = [path.name for path in destinations if path.exists() or path.is_symlink()]
+            if existing and QMessageBox.question(
+                    self, "Replace G-code files?",
+                    "Replace the following files?\n\n" + "\n".join(existing),
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return
+        written: list[Path] = []
         try:
-            Path(destination).write_text(grbl_gcode(self.job, program), encoding="utf-8")
+            for destination in destinations:
+                if destination.is_dir():
+                    raise IsADirectoryError(f"Cannot replace the directory {destination}.")
+            with tempfile.TemporaryDirectory(dir=destinations[0].parent) as directory:
+                staged = []
+                for destination, program in zip(destinations, programs):
+                    path = Path(directory) / destination.name
+                    path.write_text(grbl_gcode(self.job, program), encoding="utf-8")
+                    staged.append(path)
+                for path, destination in zip(staged, destinations):
+                    path.replace(destination)
+                    written.append(destination)
         except OSError as exc:
-            QMessageBox.warning(self, "Could not export", str(exc))
+            saved = "\n\nAlready exported:\n" + "\n".join(map(str, written)) if written else ""
+            QMessageBox.warning(self, "Could not export", str(exc) + saved)
             return
-        self._set_message(f"Exported {destination}")
+        if len(written) == 1:
+            self._set_message(f"Exported {written[0]}")
+        else:
+            self._set_message("Exported tool programs\n" + "\n".join(map(str, written)))
 
 
 def main() -> int:

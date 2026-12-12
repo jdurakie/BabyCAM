@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -14,12 +15,16 @@ class Contour:
     layer: str
     points: tuple[Point, ...]  # Closed: last point equals first point.
     error: str | None = None
+    circle_center: Point | None = None
+    circle_diameter: float | None = None
 
 
 @dataclass(frozen=True)
 class ReferencePath:
     layer: str
     points: tuple[Point, ...]
+    id: str = ""
+    error: str | None = None
 
 
 @dataclass
@@ -30,6 +35,10 @@ class Drawing:
     references: list[ReferencePath]
     warnings: list[str]
     bounds: tuple[float, float, float, float]
+
+    def geometry(self) -> Iterator[Contour | ReferencePath]:
+        yield from self.contours
+        yield from self.references
 
 
 @dataclass
@@ -43,6 +52,8 @@ class Tool:
     stepdown: float | None = None
     can_plunge: bool = False
     cutting_length: float | None = None
+    kind: str = "endmill"  # endmill | drill
+    peck_depth: float | None = None
 
 
 @dataclass
@@ -80,6 +91,15 @@ class Operation:
     tab_width: float | None = None
     tab_rise: float | None = None
     suppressed_dogbones: set[int] = field(default_factory=set)
+    kind: str = "profile"  # profile | follow | drill
+    reverse: bool = False
+    tool_id: int = 0
+
+    @property
+    def label(self) -> str:
+        if self.kind == "profile":
+            return self.side.title()
+        return "Follow Line" if self.kind == "follow" else "Drill"
 
 
 @dataclass
@@ -88,3 +108,10 @@ class Job:
     tool: Tool = field(default_factory=Tool)
     setup: Setup = field(default_factory=Setup)
     operations: list[Operation] = field(default_factory=list)
+    additional_tools: dict[int, Tool] = field(default_factory=dict)
+
+    def tools(self) -> dict[int, Tool]:
+        return {0: self.tool, **self.additional_tools}
+
+    def tool_for(self, operation: Operation) -> Tool | None:
+        return self.tool if operation.tool_id == 0 else self.additional_tools.get(operation.tool_id)

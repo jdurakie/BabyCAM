@@ -1,4 +1,4 @@
-"""Global endmill presets; jobs receive independent copies."""
+"""Global tool presets; jobs receive independent copies."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ def load_tools(path: Path | None = None) -> list[Tool]:
         return []
     data = json.loads(source.read_text(encoding="utf-8"))
     if not isinstance(data, list):
-        raise ValueError("Tool library must contain a list of endmills.")
+        raise ValueError("Tool library must contain a list of tools.")
     return [Tool(**item) for item in data]
 
 
