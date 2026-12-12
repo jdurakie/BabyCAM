@@ -14,7 +14,7 @@ from typing import Callable
 
 import ezdxf
 from ezdxf import units
-from PySide6.QtCore import QPoint, QRectF, Qt, QTimer
+from PySide6.QtCore import QItemSelectionModel, QPoint, QRectF, Qt, QTimer
 from PySide6.QtGui import (QAction, QColor, QKeySequence, QPainter, QPainterPath,
                           QPainterPathStroker, QPalette, QPen, QShortcut, QTransform)
 from PySide6.QtWidgets import (
@@ -341,6 +341,7 @@ class MainWindow(QMainWindow):
         self.contours.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
         self.contours.itemSelectionChanged.connect(self._contour_selected)
         self.operations = QListWidget()
+        self.operations.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
         self.operations.itemSelectionChanged.connect(self._operation_selected)
 
         left = QWidget()
@@ -499,10 +500,11 @@ class MainWindow(QMainWindow):
         count_invalid = self.tab_min.value() > self.tab_max.value()
         self._mark_invalid(self.tab_min, count_invalid)
         self._mark_invalid(self.tab_max, count_invalid)
-        operation = self._current_operation()
-        self._mark_invalid(self.depth_mode, operation is not None and self.depth_mode.currentIndex() == 0)
-        self._mark_invalid(self.cut_depth, operation is not None and
-                           self.depth_mode.currentIndex() == 2 and not _positive_field(self.cut_depth))
+        selected = self._selected_operations()
+        self._mark_invalid(self.depth_mode, any(op.depth_mode is None for op in selected))
+        self._mark_invalid(self.cut_depth, self.depth_mode.currentIndex() == 2 and
+                           any(op.depth is None or op.depth <= 0 for op in selected))
+        operation = selected[0] if len(selected) == 1 else None
         if operation is not None and operation.tabs:
             self._mark_invalid(self.cut_tab_width, not _positive_field(self.cut_tab_width))
             cut_rise = _float(self.cut_tab_rise.text())
@@ -617,7 +619,7 @@ class MainWindow(QMainWindow):
                 button.clicked.connect(lambda _checked=False, cut=cut: self._assign(cut))
                 row.addWidget(button)
             layout.addLayout(row)
-        box = QGroupBox("Selected cut")
+        box = QGroupBox("Selected cuts")
         self.selected_cut_box = box
         form = QFormLayout(box)
         self.cut_form = form
@@ -627,8 +629,9 @@ class MainWindow(QMainWindow):
         self.cut_tool = QComboBox()
         self.cut_tool.currentIndexChanged.connect(self._edit_operation)
         self.depth_mode = ValidatedComboBox()
+        self.depth_mode.setPlaceholderText("Mixed depth modes")
         self.depth_mode.addItems(["Depth not selected", "Through", "To depth"])
-        self.depth_mode.currentIndexChanged.connect(self._edit_operation)
+        self.depth_mode.currentIndexChanged.connect(self._edit_depth)
         form.addRow("Depth mode", self.depth_mode)
         self.cut_depth = ValidatedLineEdit()
         self.cut_depth.setPlaceholderText("mm below stock top")
@@ -640,7 +643,7 @@ class MainWindow(QMainWindow):
             QPalette.ColorGroup.Disabled, QPalette.ColorRole.PlaceholderText,
             depth_palette.color(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text))
         self.cut_depth.setPalette(depth_palette)
-        self.cut_depth.textChanged.connect(self._edit_operation)
+        self.cut_depth.textChanged.connect(self._edit_depth)
         self.cut_depth_label = QLabel("To depth (mm)")
         form.addRow(self.cut_depth_label, self.cut_depth)
         self._set_cut_depth_enabled(False)
@@ -691,9 +694,9 @@ class MainWindow(QMainWindow):
         self.dogbone_list.setMaximumHeight(100)
         self.dogbone_list.itemChanged.connect(self._toggle_dogbone_candidate)
         form.addRow("Relief corners", self.dogbone_list)
-        remove = QPushButton("Remove selected cut")
-        remove.clicked.connect(self._remove_operation)
-        form.addRow(remove)
+        self.remove_cut = QPushButton("Remove selected cut")
+        self.remove_cut.clicked.connect(self._remove_operation)
+        form.addRow(self.remove_cut)
         box.setEnabled(False)
         layout.addWidget(box)
         layout.addStretch()
@@ -1005,20 +1008,19 @@ class MainWindow(QMainWindow):
                 continue
             self.job.operations.append(candidate)
             added.append(identifier)
-        self._update_operation_list()
+        self._update_operation_list(set(added) if added else None)
         if added:
-            for i in range(self.operations.count()):
-                if self.operations.item(i).data(Qt.ItemDataRole.UserRole) == added[0]:
-                    self.operations.setCurrentRow(i)
-                    break
             self.tabs.setCurrentIndex(2)
-        self._refresh()
+        self._operation_selected()
         if creation_error:
             self._set_message(creation_error, error=True)
 
-    def _update_operation_list(self) -> None:
-        current = self._current_operation()
-        old_id = current.contour_id if current else None
+    def _update_operation_list(self, selected_ids: set[str] | None = None) -> None:
+        if selected_ids is None:
+            selected_ids = self._selected_operation_ids()
+        current = self.operations.currentItem()
+        current_id = current.data(Qt.ItemDataRole.UserRole) if current is not None else None
+        next_current = None
         self.operations.blockSignals(True)
         self.operations.clear()
         if self.job.drawing:
@@ -1041,22 +1043,30 @@ class MainWindow(QMainWindow):
                         item.setText(item.text() + " · Dogbones")
                 item.setData(Qt.ItemDataRole.UserRole, operation.contour_id)
                 self.operations.addItem(item)
-                if operation.contour_id == old_id:
-                    self.operations.setCurrentItem(item)
+                if operation.contour_id in selected_ids:
+                    if next_current is None or operation.contour_id == current_id:
+                        next_current = item
+                    item.setSelected(True)
+        if next_current is not None:
+            self.operations.setCurrentItem(next_current, QItemSelectionModel.SelectionFlag.NoUpdate)
         self.operations.blockSignals(False)
 
+    def _selected_operation_ids(self) -> set[str]:
+        return {item.data(Qt.ItemDataRole.UserRole) for item in self.operations.selectedItems()}
+
+    def _selected_operations(self) -> list[Operation]:
+        selected_ids = self._selected_operation_ids()
+        return [op for op in self.job.operations if op.contour_id in selected_ids]
+
     def _current_operation(self) -> Operation | None:
-        item = self.operations.currentItem()
-        if item is None:
-            return None
-        identifier = item.data(Qt.ItemDataRole.UserRole)
-        return next((op for op in self.job.operations if op.contour_id == identifier), None)
+        selected = self._selected_operations()
+        return selected[0] if len(selected) == 1 else None
 
     def _select_operation_by_id(self, identifier: str) -> None:
         for index in range(self.operations.count()):
             item = self.operations.item(index)
             if item.data(Qt.ItemDataRole.UserRole) == identifier:
-                self.operations.setCurrentItem(item)
+                self.operations.setCurrentItem(item, QItemSelectionModel.SelectionFlag.ClearAndSelect)
                 break
 
     def _cut_clicked(self, identifier: str, point: Point) -> None:
@@ -1085,9 +1095,11 @@ class MainWindow(QMainWindow):
         self._refresh()
 
     def _operation_selected(self) -> None:
-        operation = self._current_operation()
+        selected = self._selected_operations()
+        operation = selected[0] if len(selected) == 1 else None
+        bulk = len(selected) > 1
         self._refreshing = True
-        self.selected_cut_box.setEnabled(operation is not None)
+        self.selected_cut_box.setEnabled(bool(selected))
         if operation and self.job.drawing:
             match = next(((index, item) for index, item in enumerate(self.job.drawing.geometry(), 1)
                           if item.id == operation.contour_id), None)
@@ -1097,12 +1109,18 @@ class MainWindow(QMainWindow):
                 self.cut_label.setText(f"{operation.label} · {geometry.layer} ({source} {index})")
             else:
                 self.cut_label.setText(operation.label)
+        elif bulk:
+            self.cut_label.setText(f"{len(selected)} cuts selected")
         else:
             self.cut_label.setText("No cut selected")
-        self.depth_mode.setCurrentIndex(
-            1 if operation and operation.depth_mode == "through" else
-            2 if operation and operation.depth_mode == "depth" else 0)
-        self.cut_depth.setText(number(operation.depth) if operation and operation.depth else "")
+        modes = {op.depth_mode for op in selected}
+        mode = next(iter(modes)) if len(modes) == 1 else None
+        mode_index = -1 if len(modes) > 1 else (None, "through", "depth").index(mode)
+        self.depth_mode.setCurrentIndex(mode_index)
+        depths = {op.depth for op in selected}
+        depth = next(iter(depths)) if len(depths) == 1 else None
+        self.cut_depth.setPlaceholderText("Mixed depths" if len(depths) > 1 else "mm below stock top")
+        self.cut_depth.setText(number(depth) if depth else "")
         self._refresh_cut_tools(operation)
         profile = bool(operation and operation.kind == "profile")
         follow = bool(operation and operation.kind == "follow")
@@ -1138,10 +1156,12 @@ class MainWindow(QMainWindow):
             except CAMError:
                 pass
         self.dogbone_list.blockSignals(False)
-        self._set_cut_depth_enabled(bool(operation and operation.depth_mode == "depth"))
+        self._set_cut_depth_enabled(mode == "depth")
+        self.cut_form.setRowVisible(self.cut_tool, not bulk)
+        self.cut_form.setRowVisible(self.remove_cut, not bulk)
         for field in (self.direction, self.cut_tab_controls, self.cut_dogbones, self.cut_tab_min,
                       self.cut_tab_max, self.cut_tab_width, self.cut_tab_rise, self.dogbone_list):
-            self.cut_form.setRowVisible(field, profile or operation is None)
+            self.cut_form.setRowVisible(field, profile or not selected)
         for widget in (self.tab_auto_button, self.tab_manual_button, self.tab_clear_button,
                        self.cut_dogbones, self.cut_tab_min, self.cut_tab_max,
                        self.cut_tab_width, self.cut_tab_rise):
@@ -1229,13 +1249,35 @@ class MainWindow(QMainWindow):
         QToolTip.showText(button.mapToGlobal(button.rect().bottomLeft()), message, button)
         self._set_message(message, error=True)
 
+    def _edit_depth(self, *_args) -> None:
+        if self._refreshing:
+            return
+        selected = self._selected_operations()
+        if not selected:
+            return
+        typing = self.sender() is self.cut_depth
+        if typing:
+            depth = _float(self.cut_depth.text())
+            for operation in selected:
+                operation.depth = depth
+        else:
+            index = self.depth_mode.currentIndex()
+            if index < 0:
+                return
+            for operation in selected:
+                operation.depth_mode = (None, "through", "depth")[index]
+        self._update_operation_list()
+        if typing:
+            self._refresh()  # Keep partially typed values in the depth field.
+        else:
+            self._operation_selected()
+
     def _edit_operation(self, *_args) -> None:
         if self._refreshing:
             return
         operation = self._current_operation()
         if operation is None:
             return
-        editing_depth = self.sender() is self.cut_depth
         if (operation.tabs and
                 ((self.cut_tab_width.text().strip() and _float(self.cut_tab_width.text()) is None)
                  or _float(self.cut_tab_rise.text()) is None)):
@@ -1243,8 +1285,6 @@ class MainWindow(QMainWindow):
             self._set_message("Enter a valid tab width and tab rise for this cut.", error=True)
             return
         old = replace(operation, suppressed_dogbones=set(operation.suppressed_dogbones))
-        operation.depth_mode = (None, "through", "depth")[self.depth_mode.currentIndex()]
-        operation.depth = _float(self.cut_depth.text())
         if self.cut_tool.currentData() is not None:
             operation.tool_id = self.cut_tool.currentData()
         if operation.kind == "follow":
@@ -1265,12 +1305,8 @@ class MainWindow(QMainWindow):
             self._operation_selected()
             self._set_message(str(exc), error=True)
             return
-        self._set_cut_depth_enabled(operation.depth_mode == "depth")
         self._update_operation_list()
-        if editing_depth:
-            self._refresh()  # Keep partially typed values in the depth field.
-        else:
-            self._operation_selected()
+        self._operation_selected()
 
     def _set_cut_depth_enabled(self, enabled: bool) -> None:
         self.cut_depth.setEnabled(enabled)
@@ -1330,6 +1366,7 @@ class MainWindow(QMainWindow):
     def _deselect_cut(self) -> None:
         if self.operations.currentItem() is not None:
             self.operations.setCurrentRow(-1)
+        self.operations.clearSelection()
 
     def _highlight_contours(self, selected_ids: set[str]) -> None:
         for item in self.scene.items():
@@ -1381,10 +1418,10 @@ class MainWindow(QMainWindow):
                 item.setZValue(5 if is_selected else 2)
                 item.setSelected(is_selected)
             paths, errors = preview_paths(self.job)
-            selected_op = self._current_operation()
+            selected_cuts = self._selected_operation_ids()
             for planned in paths:
                 operation = planned.operation
-                selected = operation is selected_op
+                selected = operation.contour_id in selected_cuts
                 color = _cut_preview_color(operation)
                 diameter = self.job.tool_for(operation).diameter
                 x, y = planned.points[0]

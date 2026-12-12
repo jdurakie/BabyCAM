@@ -342,6 +342,43 @@ class UIWorkflowTests(unittest.TestCase):
         window.deleteLater()
         APPLICATION.processEvents()
 
+    def test_bulk_assignment_sets_depth_for_all_new_cuts(self):
+        window = MainWindow()
+        self.addCleanup(window.deleteLater)
+        window.open_dxf(str(FIXTURE))
+        window.tool_name.setText("flat")
+        window.diameter.setText("1")
+        window.can_plunge.setChecked(True)
+        window.contours.setCurrentRow(0)
+        window._assign("outside")
+        window.depth_mode.setCurrentIndex(2)
+        window.cut_depth.setText("1.25")
+
+        window.contours.selectAll()
+        window._assign("inside")
+        existing, *batch = window.job.operations
+        self.assertEqual(len(batch), 2)
+        self.assertEqual(len(window.operations.selectedItems()), 2)
+        self.assertEqual(window.cut_label.text(), "2 cuts selected")
+
+        window.depth_mode.setCurrentIndex(1)
+        self.assertEqual([cut.depth_mode for cut in batch], ["through", "through"])
+        window.depth_mode.setCurrentIndex(2)
+        window.cut_depth.setText("2.5")
+        self.assertEqual([(cut.depth_mode, cut.depth) for cut in batch], [("depth", 2.5)] * 2)
+        self.assertEqual((existing.depth_mode, existing.depth), ("depth", 1.25))
+
+        window.operations.setCurrentRow(1)
+        window.cut_depth.setText("3")
+        self.assertEqual([cut.depth for cut in batch], [3.0, 2.5])
+
+        window.operations.item(2).setSelected(True)
+        self.assertEqual(window.cut_depth.placeholderText(), "Mixed depths")
+        self.assertEqual(window.cut_depth.text(), "")
+        window.cut_depth.setText("4")
+        self.assertEqual([cut.depth for cut in batch], [4.0, 4.0])
+        window.close()
+
     def test_to_depth_field_stays_editable_and_marks_invalid_values(self):
         window = MainWindow()
         window.open_dxf(str(FIXTURE))
@@ -699,7 +736,7 @@ class UIWorkflowTests(unittest.TestCase):
         window.deleteLater()
         APPLICATION.processEvents()
 
-    def test_follow_and_drill_export_all_tool_files_together(self):
+    def test_batch_follow_and_drill_depths_export_for_every_selected_path(self):
         window = MainWindow()
         self.addCleanup(window.deleteLater)
         with tempfile.TemporaryDirectory() as directory:
@@ -707,7 +744,9 @@ class UIWorkflowTests(unittest.TestCase):
             drawing = ezdxf.new("R2010")
             drawing.units = units.MM
             drawing.modelspace().add_line((0, 0), (12, 0))
+            drawing.modelspace().add_line((0, 14), (12, 14))
             drawing.modelspace().add_circle((5, 8), 2)
+            drawing.modelspace().add_circle((10, 8), 2)
             drawing.saveas(source)
             window.open_dxf(str(source))
             for field, value in ((window.thickness, "6"), (window.safe_z, "5"),
@@ -717,11 +756,18 @@ class UIWorkflowTests(unittest.TestCase):
                 field.setText(value)
             window.can_plunge.setChecked(True)
             window.tabs.setCurrentIndex(2)
-            window.contours.setCurrentRow(1)
+            window.contours.setCurrentRow(2)
+            window.contours.item(3).setSelected(True)
             buttons = {button.text(): button for button in window.findChildren(QPushButton)}
             buttons["Follow Line"].click()
+            follow_cuts = window.job.operations[:]
+            self.assertEqual([cut.kind for cut in follow_cuts], ["follow", "follow"])
+            window.depth_mode.setCurrentIndex(1)
+            self.assertEqual([cut.depth_mode for cut in follow_cuts], ["through", "through"])
             window.depth_mode.setCurrentIndex(2)
             window.cut_depth.setText("1")
+            self.assertEqual([cut.depth for cut in follow_cuts], [1, 1])
+            window.operations.setCurrentRow(0)
             window.reverse_follow.setChecked(True)
             self.assertTrue(any(item.data(2) == "follow-direction" for item in window.scene.items()))
             self.assertEqual(planned_path(window.job, window.job.operations[0], None).points[0], (12, 0))
@@ -734,10 +780,25 @@ class UIWorkflowTests(unittest.TestCase):
                                  (window.peck_depth, "2")):
                 field.setText(value)
             window.tabs.setCurrentIndex(2)
-            window.contours.setCurrentRow(0)
+            window.show()
+            APPLICATION.processEvents()
+            for point, modifier in ((QPointF(5, 10), Qt.KeyboardModifier.NoModifier),
+                                    (QPointF(10, 10), Qt.KeyboardModifier.ControlModifier)):
+                QTest.mouseClick(window.canvas.viewport(), Qt.MouseButton.LeftButton, modifier,
+                                 pos=window.canvas.mapFromScene(point))
+                APPLICATION.processEvents()
+            self.assertEqual(len(window.contours.selectedItems()), 2)
             buttons["Drill"].click()
+            drill_cuts = window.job.operations[2:]
+            self.assertEqual([cut.kind for cut in drill_cuts], ["drill", "drill"])
             self.assertEqual(window.export_button.property("exportState"), "blocked")
             window.depth_mode.setCurrentIndex(1)
+            self.assertEqual([cut.depth_mode for cut in drill_cuts], ["through", "through"])
+            window.depth_mode.setCurrentIndex(2)
+            self.assertEqual(window.export_button.property("exportState"), "blocked")
+            QTest.keyClicks(window.cut_depth, "4.5")
+            self.assertEqual([cut.depth for cut in drill_cuts], [4.5, 4.5])
+            self.assertEqual([cut.depth for cut in follow_cuts], [1, 1])
             self.assertEqual(window.export_button.property("exportState"), "warnings")
             self.assertTrue(any("drills a 3 mm hole" in warning for warning in window._export_warnings))
             with patch.object(QFileDialog, "getExistingDirectory", return_value=directory) as choose:
@@ -749,7 +810,11 @@ class UIWorkflowTests(unittest.TestCase):
             mill, drill = [(Path(directory) / name).read_text() for name in expected_files]
             self.assertIn("G0 X12 Y0", mill)
             self.assertIn("G1 X0 Y0", mill)
+            self.assertIn("G0 X0 Y14\nG1 Z-1", mill)
+            self.assertEqual(mill.count("G1 Z-1"), 2)
             self.assertIn("G0 X5 Y8\nG1 Z-2 F100\nG0 Z5\nG1 Z-4\nG0 Z5", drill)
+            self.assertIn("G0 X10 Y8\nG1 Z-2\nG0 Z5\nG1 Z-4\nG0 Z5\nG1 Z-4.5\nG0 Z5", drill)
+            self.assertEqual(drill.count("G1 Z-4.5"), 2)
             self.assertNotIn("M6", mill + drill)
         window.close()
 
